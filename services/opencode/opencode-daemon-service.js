@@ -35,6 +35,11 @@ import {
   beginStream,
   endStream,
   emitJsonStringMarker,
+  emitRecord,
+  emitPart,
+  emitPartDelta,
+  emitRecordRemoved,
+  buildRecord,
   emitSessionId,
   emitToolResultMessage,
   emitToolUseMessage,
@@ -1521,6 +1526,18 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
       // The compaction marker is authoritative on its own; do not hide it
       // behind `turn` (manual compaction may run without an active turn).
       _maybeHandleCompactionPart(props, sessionID, turn);
+      // Record-level fact: one part created or changed. Carries its owner so
+      // the host can update the right row without guessing.
+      {
+        const part = props?.part;
+        const ownerSession = sessionID || turn?.sessionId || null;
+        if (ownerSession && part && typeof part === 'object' && part.id) {
+          const ownerMessage = typeof props?.messageID === 'string' && props.messageID
+            ? props.messageID
+            : (typeof part.messageID === 'string' ? part.messageID : '');
+          emitPart({ sessionID: ownerSession, messageID: ownerMessage, part });
+        }
+      }
       if (turn) _handlePartUpdated(props, turn);
       break;
     case 'message.part.delta':
@@ -1530,6 +1547,15 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
       // Track assistant message info (id/role/tokens/cost) for MESSAGE_END and turn usage aggregation.
       if (props?.info && typeof props.info === 'object') {
         const info = props.info;
+        // Record-level fact: the whole record, id-stable and repeatable.
+        // `parts` is null when the engine only sent the header; the host must
+        // then keep the parts it already collected.
+        {
+          const ownerSession = sessionID || info.sessionID || turn?.sessionId || null;
+          if (ownerSession && typeof info.id === 'string' && info.id) {
+            emitRecord(ownerSession, buildRecord(info, Array.isArray(props.parts) ? props.parts : null));
+          }
+        }
         const isCompaction = info.role === 'compaction'
           || info.type === 'compaction'
           || info.mode === 'compaction'
@@ -1585,6 +1611,7 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
           sessionID,
           messageID: props.messageID,
         });
+        emitRecordRemoved({ sessionID, messageIDs: [props.messageID] });
       }
       break;
     case 'session.reasoning.delta':
@@ -1595,6 +1622,13 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
         // thinking bubble behind the card.
         if (sid && _activeCompactions.has(sid)) break;
         emitJsonStringMarker('[THINKING_DELTA]', props.delta);
+        emitPartDelta({
+          sessionID: sid,
+          messageID: _currentAssistantMessageID(turn, props),
+          partID: typeof props?.partID === 'string' ? props.partID : '',
+          kind: 'reasoning',
+          text: props.delta,
+        });
       }
       break;
     case 'session.text.delta':
@@ -1616,6 +1650,13 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
           });
         } else {
           emitJsonStringMarker('[CONTENT_DELTA]', props.delta);
+          emitPartDelta({
+            sessionID: sid,
+            messageID: _currentAssistantMessageID(turn, props),
+            partID: typeof props?.partID === 'string' ? props.partID : '',
+            kind: 'text',
+            text: props.delta,
+          });
         }
       }
       break;
@@ -2099,6 +2140,19 @@ function _handlePartUpdated(props, turn) {
 }
 
 /**
+ * The message a bare delta belongs to when the engine did not name it.
+ *
+ * <p>Only used by the compatibility delta events (`session.text.delta` /
+ * `session.reasoning.delta`); v2's `message.part.delta` always names its owner.
+ * Returning an empty id is deliberate: the host must not invent one.</p>
+ */
+function _currentAssistantMessageID(turn, props) {
+  if (typeof props?.messageID === 'string' && props.messageID) return props.messageID;
+  if (typeof turn?.lastInfo?.id === 'string' && turn.lastInfo.id) return turn.lastInfo.id;
+  return '';
+}
+
+/**
  * Emit content/reasoning deltas. The part type comes from the tracked part
  * (delta events only carry `field` + `delta`).
  */
@@ -2110,7 +2164,9 @@ function _handlePartDelta(props, turn, sessionID = null) {
   const ptype = part?.type;
   const sid = sessionID || turn.sessionId;
   const active = sid ? _activeCompactions.get(sid) : null;
-  const messageID = typeof props?.messageID === 'string' ? props.messageID : '';
+  const messageID = typeof props?.messageID === 'string' && props.messageID
+    ? props.messageID
+    : (typeof part?.messageID === 'string' ? part.messageID : '');
   // Delimit the compaction window by the summary message id when it is known.
   // Before `message.updated` names it, every delta belongs to the compaction.
   const isCompactionOutput = Boolean(active)
@@ -2118,6 +2174,7 @@ function _handlePartDelta(props, turn, sessionID = null) {
   if (ptype === 'reasoning') {
     if (active) return;
     emitJsonStringMarker('[THINKING_DELTA]', delta);
+    emitPartDelta({ sessionID: sid, messageID, partID, kind: 'reasoning', text: delta });
   } else if (ptype === 'text' || !ptype) {
     if (isCompactionOutput) {
       active.summary += delta;
@@ -2134,6 +2191,7 @@ function _handlePartDelta(props, turn, sessionID = null) {
       });
     } else {
       emitJsonStringMarker('[CONTENT_DELTA]', delta);
+      emitPartDelta({ sessionID: sid, messageID, partID, kind: 'text', text: delta });
     }
   }
 }

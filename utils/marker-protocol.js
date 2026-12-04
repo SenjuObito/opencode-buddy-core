@@ -110,6 +110,93 @@ export function emitToolResultMessage({ toolUseId, content, isError = false }) {
   });
 }
 
+// =============================================================================
+// Record-level facts (transcript protocol v1)
+//
+// These markers carry the engine's own identity (message id, part id, turn id)
+// so the host never has to infer "which row is this" from arrival order or
+// content. They are emitted alongside the legacy markers during the migration;
+// a host that does not know them ignores them.
+// =============================================================================
+
+/**
+ * Normalize one engine message into the record shape the transcript contract
+ * uses. Fields the engine already owns are passed through unchanged; nothing
+ * here is display policy.
+ *
+ * @param {object|null|undefined} info   engine message info
+ * @param {object[]|null|undefined} parts engine parts belonging to it
+ */
+export function buildRecord(info, parts) {
+  const safeInfo = info && typeof info === 'object' ? info : {};
+  const time = safeInfo.time && typeof safeInfo.time === 'object' ? safeInfo.time : {};
+  const created = typeof time.created === 'number' ? time.created : null;
+  const completed = typeof time.completed === 'number' ? time.completed : null;
+  const role = typeof safeInfo.role === 'string' ? safeInfo.role : 'assistant';
+  const status = role === 'assistant'
+    ? (completed != null ? 'complete' : 'streaming')
+    : 'complete';
+  return {
+    id: typeof safeInfo.id === 'string' ? safeInfo.id : '',
+    role,
+    parentID: typeof safeInfo.parentID === 'string' ? safeInfo.parentID : null,
+    createdAt: created,
+    completedAt: completed,
+    status,
+    model: typeof safeInfo.modelID === 'string' ? safeInfo.modelID : null,
+    tokens: safeInfo.tokens && typeof safeInfo.tokens === 'object' ? safeInfo.tokens : null,
+    cost: typeof safeInfo.cost === 'number' ? safeInfo.cost : null,
+    summary: safeInfo.summary === true,
+    agent: typeof safeInfo.agent === 'string' ? safeInfo.agent : null,
+    // null means "not provided; keep what the host already has"; [] means the
+    // engine really has no parts. The distinction matters because a record
+    // update must not wipe parts the host collected from earlier facts.
+    parts: Array.isArray(parts) ? parts : null,
+  };
+}
+
+/** `[RECORD] {sessionID, record}` — one whole record, id-stable, repeatable. */
+export function emitRecord(sessionID, record) {
+  if (!sessionID || !record || typeof record !== 'object' || !record.id) return;
+  console.log(`[RECORD] ${JSON.stringify({ sessionID, record })}`);
+}
+
+/**
+ * `[PART] {sessionID, messageID, part}` — one part created or changed
+ * (tool state, text finalization, pruning of old output).
+ */
+export function emitPart({ sessionID, messageID, part }) {
+  if (!sessionID || !part || typeof part !== 'object' || !part.id) return;
+  const owner = messageID || (typeof part.messageID === 'string' ? part.messageID : '');
+  if (!owner) return;
+  console.log(`[PART] ${JSON.stringify({ sessionID, messageID: owner, part })}`);
+}
+
+/**
+ * `[PART_DELTA] {sessionID, messageID, partID, kind, text}` — text appended to
+ * one part. `kind` is `text` or `reasoning`.
+ */
+export function emitPartDelta({ sessionID, messageID, partID, kind, text }) {
+  if (!sessionID || typeof text !== 'string' || !text) return;
+  if (!messageID && !partID) return;
+  console.log(`[PART_DELTA] ${JSON.stringify({
+    sessionID,
+    messageID: messageID || '',
+    partID: partID || '',
+    kind: kind === 'reasoning' ? 'reasoning' : 'text',
+    text,
+  })}`);
+}
+
+/** `[RECORD_REMOVED] {sessionID, messageIDs[]}` — the only deletion channel. */
+export function emitRecordRemoved({ sessionID, messageIDs }) {
+  const ids = Array.isArray(messageIDs)
+    ? messageIDs.filter((id) => typeof id === 'string' && id)
+    : [];
+  if (!sessionID || ids.length === 0) return;
+  console.log(`[RECORD_REMOVED] ${JSON.stringify({ sessionID, messageIDs: ids })}`);
+}
+
 export function safePromptArg(text) {
   if (typeof text === 'string' && text.startsWith('-')) {
     return ` ${text}`;
