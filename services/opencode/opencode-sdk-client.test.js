@@ -18,6 +18,7 @@ import {
   setSessionAgent,
   setSessionModel,
   shareSession,
+  shellAsync,
   summarizeSession,
   toV2ModelRef,
   unshareSession,
@@ -277,6 +278,68 @@ test('v2 prompt body carries no agent/model (they live on the session)', async (
     assert.equal(body.text, 'hello');
     assert.equal(body.agent, undefined);
     assert.equal(body.model, undefined);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('v2 prompt carries the client turn id as the user message id', async () => {
+  lockV2();
+  const stub = stubFetch(() => jsonResponse({ data: { id: 'msg_client_turn' } }));
+  try {
+    const result = await promptAsync(SESSION_ID, 'hello', {
+      messageID: 'msg_client_turn',
+    });
+    const body = JSON.parse(stub.calls[0].init.body);
+    assert.equal(body.id, 'msg_client_turn');
+    assert.equal(result.id, 'msg_client_turn');
+  } finally {
+    stub.restore();
+  }
+});
+
+test('v2 shell history becomes a user prompt with a bash tool part', async () => {
+  lockV2();
+  const stub = stubFetch(() => jsonResponse({
+    data: [{
+      id: 'msg_shell_history',
+      type: 'shell',
+      time: { created: 100, completed: 200 },
+      command: 'pwd',
+      output: { output: '/tmp\n' },
+      exit: 0,
+    }],
+  }));
+  try {
+    const page = await listMessagesPage(SESSION_ID, '', {});
+    assert.equal(page.entries.length, 1);
+    const entry = page.entries[0];
+    assert.equal(entry.info.role, 'user');
+    assert.equal(entry.info.time.completed, 200);
+    const text = entry.parts.find((part) => part.type === 'text');
+    const tool = entry.parts.find((part) => part.type === 'tool');
+    assert.equal(text?.text, '!pwd');
+    assert.equal(tool?.tool, 'bash');
+    assert.equal(tool?.state.status, 'completed');
+    assert.equal(tool?.state.output, '/tmp\n');
+  } finally {
+    stub.restore();
+  }
+});
+
+test('v2 shell sends only the documented id + command body', async () => {
+  lockV2();
+  const stub = stubFetch(() => jsonResponse({}, 204));
+  try {
+    await shellAsync(SESSION_ID, 'printf hi', {
+      id: 'msg_shell_turn',
+      agent: 'plan',
+      model: V2_MODEL,
+      directory: '/tmp/work',
+    });
+    assert.equal(stub.calls[0].path, `/api/session/${SESSION_ID}/shell`);
+    const body = JSON.parse(stub.calls[0].init.body);
+    assert.deepEqual(body, { command: 'printf hi', id: 'msg_shell_turn' });
   } finally {
     stub.restore();
   }

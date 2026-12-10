@@ -68,6 +68,18 @@ export function flattenToolContent(content) {
   return parts.join('\n');
 }
 
+/** The shell row stores output in an object; tolerate plain text as well. */
+function shellOutputText(value) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    if (typeof value.output === 'string') return value.output;
+    if (typeof value.text === 'string') return value.text;
+    if (typeof value.stdout === 'string') return value.stdout;
+    if (typeof value.stderr === 'string') return value.stderr;
+  }
+  return flattenToolContent(value);
+}
+
 function getAuthHeader() {
   const pwd = serveManager.getServerPassword();
   if (!pwd) return {};
@@ -803,6 +815,12 @@ export async function promptAsync(sessionId, text, options = {}) {
     const body = {
       text,
     };
+    // Supplying the user message id makes the prompt's identity known before
+    // the first SSE event arrives. Without it every assistant delta would have
+    // to wait for the prompt response to learn which user turn it belongs to.
+    if (typeof options.messageID === 'string' && options.messageID) {
+      body.id = options.messageID;
+    }
 
     const files = [];
     const sourceParts = Array.isArray(options.parts) ? options.parts : [];
@@ -842,7 +860,8 @@ export async function promptAsync(sessionId, text, options = {}) {
       const errText = await res.text();
       throw new Error(`Prompt failed: HTTP ${res.status} ${errText}`);
     }
-    return;
+    const json = await res.json().catch(() => ({}));
+    return json?.data || json || {};
   }
 
   const params = {
@@ -901,9 +920,18 @@ export async function shellAsync(sessionId, command, options = {}) {
   const primaryUrl = `${baseUrl}/api/session/${encodeURIComponent(sessionId)}/shell`;
   const fallbackUrl = prefixlessUrl;
 
-  const body = { command, agent };
-  if (options.model) body.model = options.model;
-  if (options.directory) body.directory = options.directory;
+  // v2's shell body accepts exactly {id?, command}; the session already owns
+  // the agent/model/directory, so forwarding those fields is rejected by
+  // strict servers. v1 keeps its older shape.
+  const body = engineRegistry.isV2()
+    ? { command }
+    : { command, agent };
+  if (engineRegistry.isV2()) {
+    if (typeof options.id === 'string' && options.id) body.id = options.id;
+  } else {
+    if (options.model) body.model = options.model;
+    if (options.directory) body.directory = options.directory;
+  }
 
   const tryRequest = async (url) => {
     return await fetch(url, {
@@ -1927,6 +1955,39 @@ export function normalizeMessageEntry(entry, sessionId) {
   const info = source.info && typeof source.info === 'object' ? { ...source.info } : {};
   const parts = Array.isArray(source.parts) ? [...source.parts] : [];
 
+  // The engine's shell row is the user's command, not an assistant reply.
+  // Normalize it here once for every history/consumer path; hosts and the view
+  // only ever see the standard user/assistant roles.
+  const isShell = info.type === 'shell' || info.role === 'shell';
+  if (isShell) {
+    info.role = 'user';
+    if (parts.length === 0) {
+      const command = typeof info.command === 'string' ? info.command : '';
+      if (command) {
+        parts.push({ id: `${info.id || 'shell'}:prompt`, type: 'text', text: `!${command}` });
+      }
+      const output = shellOutputText(info.output);
+      const toolID = (typeof info.shellID === 'string' && info.shellID)
+        ? info.shellID
+        : `${info.id || 'shell'}:shell`;
+      const exited = typeof info.exit === 'number' ? info.exit : 0;
+      parts.push({
+        id: toolID,
+        type: 'tool',
+        callID: toolID,
+        tool: 'bash',
+        name: 'bash',
+        state: {
+          status: exited === 0 ? 'completed' : 'error',
+          input: { command },
+          output,
+          ...(exited !== 0 ? { error: output || `Process exited with code ${exited}` } : {}),
+        },
+        time: { created: info.time?.created, end: info.time?.completed },
+      });
+    }
+  }
+
   if (!info.sessionID) info.sessionID = sessionId;
   if (info.error == null && source.error != null) info.error = source.error;
   if (info.finish == null && source.finish != null) info.finish = source.finish;
@@ -2151,6 +2212,45 @@ export async function listMessagesPage(sessionId, directory, options = {}) {
 
       // Case B: Flattened format { type, text, content, ... }
       if (m.type === 'idle') continue;
+
+      if (m.type === 'shell') {
+        const command = typeof m.command === 'string' ? m.command : '';
+        const output = shellOutputText(m.output);
+        const exited = typeof m.exit === 'number' ? m.exit : 0;
+        const toolID = (typeof m.shellID === 'string' && m.shellID)
+          ? m.shellID
+          : `${m.id || 'shell'}:shell`;
+        const info = {
+          id: m.id,
+          role: 'user',
+          type: 'shell',
+          time: m.time || {},
+          sessionID: sessionId,
+          command,
+          exit: exited,
+          output: m.output,
+        };
+        const parts = [];
+        if (command) {
+          parts.push({ id: `${m.id || 'shell'}:prompt`, type: 'text', text: `!${command}` });
+        }
+        parts.push({
+          id: toolID,
+          type: 'tool',
+          callID: toolID,
+          tool: 'bash',
+          name: 'bash',
+          state: {
+            status: exited === 0 ? 'completed' : 'error',
+            input: { command },
+            output,
+            ...(exited !== 0 ? { error: output || `Process exited with code ${exited}` } : {}),
+          },
+          time: { created: m.time?.created, end: m.time?.completed },
+        });
+        entries.push(normalizeMessageEntry({ info, parts }, sessionId));
+        continue;
+      }
 
       if (m.type === 'compaction') {
         const summary = m.summary || m.content || m.text || '';

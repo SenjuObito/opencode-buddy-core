@@ -17,6 +17,25 @@ export function emitSessionId(sessionId) {
   }
 }
 
+/**
+ * Emit the control-plane identity of a turn before its prompt starts.
+ *
+ * <p>v2 accepts the prompt's user message id from the client, so the daemon
+ * knows the turn identity before the engine emits anything. The host uses this
+ * mapping to give its provisional prompt row the engine id; it is not a second
+ * user record and carries no prompt content.</p>
+ *
+ * @param {{ sessionId?: string, requestId?: string|null, turnID?: string }} info
+ */
+export function emitTurnStart({ sessionId, requestId = null, turnID } = {}) {
+  if (!sessionId || !turnID) return;
+  console.log(`[TURN_START] ${JSON.stringify({
+    sessionId,
+    requestId: typeof requestId === 'string' && requestId ? requestId : null,
+    turnID,
+  })}`);
+}
+
 export function emitUsage(usage) {
   if (usage && typeof usage === 'object') {
     console.log(`[USAGE] ${JSON.stringify(usage)}`);
@@ -132,7 +151,13 @@ export function buildRecord(info, parts) {
   const time = safeInfo.time && typeof safeInfo.time === 'object' ? safeInfo.time : {};
   const created = typeof time.created === 'number' ? time.created : null;
   const completed = typeof time.completed === 'number' ? time.completed : null;
-  const role = typeof safeInfo.role === 'string' ? safeInfo.role : 'assistant';
+  const rawRole = typeof safeInfo.role === 'string' && safeInfo.role
+    ? safeInfo.role
+    : (typeof safeInfo.type === 'string' && safeInfo.type ? safeInfo.type : 'assistant');
+  // A shell message is the user's command row, never an assistant reply.
+  // Normalize it at the record boundary so neither host nor view has to know
+  // the engine's `shell` role.
+  const role = rawRole === 'shell' || safeInfo.type === 'shell' ? 'user' : rawRole;
   const status = role === 'assistant'
     ? (completed != null ? 'complete' : 'streaming')
     : 'complete';
@@ -140,6 +165,11 @@ export function buildRecord(info, parts) {
     id: typeof safeInfo.id === 'string' ? safeInfo.id : '',
     role,
     parentID: typeof safeInfo.parentID === 'string' ? safeInfo.parentID : null,
+    // Correlates every assistant record produced by one user prompt. For v2
+    // this is also the prompt's user message id, because the client supplies
+    // it on the prompt request; the engine therefore never has to expose a
+    // separate turn concept.
+    turnID: typeof safeInfo.turnID === 'string' && safeInfo.turnID ? safeInfo.turnID : null,
     createdAt: created,
     completedAt: completed,
     status,

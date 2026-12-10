@@ -31,6 +31,7 @@
  */
 
 import { selectWorkingDirectory } from '../../utils/path-utils.js';
+import { randomBytes } from 'node:crypto';
 import {
   beginStream,
   endStream,
@@ -45,6 +46,7 @@ import {
   emitToolUseMessage,
   emitSendError,
   emitTurnEnd,
+  emitTurnStart,
   emitUsage,
 } from '../../utils/marker-protocol.js';
 import {
@@ -355,6 +357,19 @@ function aggregateTurnUsage(turn, fallbackFinalMessage) {
       total_tokens: latestInput + latestCacheRead + latestCacheWrite + totalOutput + totalReasoning,
       ...(totalCost > 0 ? { cost: totalCost } : {}),
     };
+  }
+
+  // A usage event can arrive before the assistant message id. It is still a
+  // turn fact, so use it as the fallback instead of dropping it with the
+  // synthetic record.
+  if (turn?.pendingUsage?.tokens) {
+    const pending = tokensToUsage(turn.pendingUsage.tokens);
+    if (pending) {
+      if (typeof turn.pendingUsage.cost === 'number' && turn.pendingUsage.cost > 0) {
+        pending.cost = turn.pendingUsage.cost;
+      }
+      return pending;
+    }
   }
 
   const stepTokensList = Array.from(turn?.stepTokensMap?.values() || []);
@@ -1535,7 +1550,12 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
           const ownerMessage = typeof props?.messageID === 'string' && props.messageID
             ? props.messageID
             : (typeof part.messageID === 'string' ? part.messageID : '');
-          emitPart({ sessionID: ownerSession, messageID: ownerMessage, part });
+          if (!(engineRegistry.isV2()
+              && turn?.shellMessageIds
+              && ownerMessage
+              && turn.shellMessageIds.has(ownerMessage))) {
+            emitPart({ sessionID: ownerSession, messageID: ownerMessage, part });
+          }
         }
       }
       if (turn) _handlePartUpdated(props, turn);
@@ -1552,8 +1572,37 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
         // then keep the parts it already collected.
         {
           const ownerSession = sessionID || info.sessionID || turn?.sessionId || null;
-          if (ownerSession && typeof info.id === 'string' && info.id) {
-            emitRecord(ownerSession, buildRecord(info, Array.isArray(props.parts) ? props.parts : null));
+          // v2 owns the shell row through `session.shell.started/ended`, so its
+          // engine message is duplicate plumbing. v1 has no such record synthesis
+          // and its shell message is the only user prompt row; `buildRecord`
+          // normalizes its role to `user`, so it must pass through.
+          const rawShell = info.type === 'shell' || info.role === 'shell';
+          const shellMessage = engineRegistry.isV2() && (
+            rawShell
+            || Boolean(turn?.shellMessageIds && typeof info.id === 'string' && turn.shellMessageIds.has(info.id))
+          );
+          const recordIsCompaction = info.role === 'compaction'
+            || info.type === 'compaction'
+            || info.mode === 'compaction'
+            || info.agent === 'compaction'
+            || info.isCompactSummary === true
+            || info.summary === true;
+          if (ownerSession && typeof info.id === 'string' && info.id
+              && !shellMessage && !recordIsCompaction) {
+            let recordParts = Array.isArray(props.parts) ? props.parts : null;
+            // v1 shell history/live may provide only a tool part; keep the
+            // command text so the row is a user turn, not a tool_result carrier.
+            if (!engineRegistry.isV2() && rawShell && typeof info.command === 'string'
+                && info.command && !(recordParts || []).some((part) => part?.type === 'text')) {
+              recordParts = [
+                ...(recordParts || []),
+                { id: `${info.id}:prompt`, type: 'text', text: `!${info.command}` },
+              ];
+            }
+            emitRecord(ownerSession, buildRecord({
+              ...info,
+              turnID: turn?.turnID ?? info.turnID,
+            }, recordParts));
           }
         }
         const isCompaction = info.role === 'compaction'
@@ -1584,6 +1633,14 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
         }
         const isAssistant = info.role === 'assistant' || info.type === 'assistant';
         if (turn && isAssistant && !isCompaction) {
+          if (turn.pendingUsage) {
+            // A usage event may arrive before the engine names the assistant
+            // message. Attach that fact to the real message instead of keeping
+            // a synthetic `default` record.
+            if (!info.tokens) info.tokens = turn.pendingUsage.tokens;
+            if (info.cost == null) info.cost = turn.pendingUsage.cost;
+            turn.pendingUsage = null;
+          }
           turn.lastInfo = info;
           if (info.id) {
             turn.assistantMessagesMap.set(info.id, info);
@@ -1614,6 +1671,23 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
         emitRecordRemoved({ sessionID, messageIDs: [props.messageID] });
       }
       break;
+    case 'session.reasoning.started': {
+      if (turn) {
+        const sid = sessionID || turn.sessionId;
+        if (sid && _activeCompactions.has(sid)) break;
+        const messageID = _currentAssistantMessageID(turn, props);
+        _ensureV2AssistantRecord(turn, sid, messageID, props, evt);
+        const partID = _v2PartID(messageID, 'reasoning', props);
+        if (partID) {
+          emitPart({
+            sessionID: sid,
+            messageID,
+            part: { id: partID, type: 'reasoning', text: '' },
+          });
+        }
+      }
+      break;
+    }
     case 'session.reasoning.delta':
       if (turn && typeof props?.delta === 'string' && props.delta) {
         const sid = sessionID || turn.sessionId;
@@ -1621,16 +1695,57 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
         // compaction, not of the answer. Forwarding it used to leave an extra
         // thinking bubble behind the card.
         if (sid && _activeCompactions.has(sid)) break;
-        emitJsonStringMarker('[THINKING_DELTA]', props.delta);
+        const isV2 = typeof props?.assistantMessageID === 'string' && Boolean(props.assistantMessageID);
+        const messageID = _currentAssistantMessageID(turn, props);
+        const partID = isV2
+          ? _v2PartID(messageID, 'reasoning', props)
+          : (typeof props?.partID === 'string' ? props.partID : '');
+        if (!isV2) emitJsonStringMarker('[THINKING_DELTA]', props.delta);
+        _ensureV2AssistantRecord(turn, sid, messageID, props, evt);
         emitPartDelta({
           sessionID: sid,
-          messageID: _currentAssistantMessageID(turn, props),
-          partID: typeof props?.partID === 'string' ? props.partID : '',
+          messageID,
+          partID,
           kind: 'reasoning',
           text: props.delta,
         });
       }
       break;
+    case 'session.reasoning.ended': {
+      if (turn) {
+        const sid = sessionID || turn.sessionId;
+        if (sid && _activeCompactions.has(sid)) break;
+        const messageID = _currentAssistantMessageID(turn, props);
+        const partID = _v2PartID(messageID, 'reasoning', props);
+        const text = typeof props?.text === 'string' ? props.text : '';
+        _ensureV2AssistantRecord(turn, sid, messageID, props, evt);
+        if (partID && text) {
+          emitPart({
+            sessionID: sid,
+            messageID,
+            part: { id: partID, type: 'reasoning', text },
+          });
+        }
+      }
+      break;
+    }
+    case 'session.text.started': {
+      if (turn) {
+        const sid = sessionID || turn.sessionId;
+        if ((sid && _activeCompactions.has(sid)) || turn.isCompaction) break;
+        const messageID = _currentAssistantMessageID(turn, props);
+        _ensureV2AssistantRecord(turn, sid, messageID, props, evt);
+        const partID = _v2PartID(messageID, 'text', props);
+        if (partID) {
+          emitPart({
+            sessionID: sid,
+            messageID,
+            part: { id: partID, type: 'text', text: '' },
+          });
+        }
+      }
+      break;
+    }
     case 'session.text.delta':
       if (turn && typeof props?.delta === 'string' && props.delta) {
         const sid = sessionID || turn.sessionId;
@@ -1649,44 +1764,87 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
             text: props.delta,
           });
         } else {
-          emitJsonStringMarker('[CONTENT_DELTA]', props.delta);
+          const isV2 = typeof props?.assistantMessageID === 'string' && Boolean(props.assistantMessageID);
+          const messageID = _currentAssistantMessageID(turn, props);
+          const partID = isV2
+            ? _v2PartID(messageID, 'text', props)
+            : (typeof props?.partID === 'string' ? props.partID : '');
+          // v1 compatibility: no v2 assistantMessageID means the legacy
+          // delta channel is still the only carrier. v2 never dual-writes.
+          if (!isV2) emitJsonStringMarker('[CONTENT_DELTA]', props.delta);
+          _ensureV2AssistantRecord(turn, sid, messageID, props, evt);
           emitPartDelta({
             sessionID: sid,
-            messageID: _currentAssistantMessageID(turn, props),
-            partID: typeof props?.partID === 'string' ? props.partID : '',
+            messageID,
+            partID,
             kind: 'text',
             text: props.delta,
           });
         }
       }
       break;
+    case 'session.text.ended': {
+      if (turn) {
+        const sid = sessionID || turn.sessionId;
+        const active = sid ? _activeCompactions.get(sid) : null;
+        if (active || turn.isCompaction) break;
+        const messageID = _currentAssistantMessageID(turn, props);
+        const partID = _v2PartID(messageID, 'text', props);
+        const text = typeof props?.text === 'string' ? props.text : '';
+        _ensureV2AssistantRecord(turn, sid, messageID, props, evt);
+        if (partID && text) {
+          emitPart({
+            sessionID: sid,
+            messageID,
+            part: { id: partID, type: 'text', text },
+          });
+        }
+      }
+      break;
+    }
     case 'session.step.ended': {
-      if (turn && props?.tokens && typeof props.tokens === 'object') {
-        const msgId = props.assistantMessageID || 'default';
-        const info = {
-          id: msgId,
-          type: 'assistant',
-          role: 'assistant',
-          tokens: props.tokens,
-          cost: props.cost,
-        };
-        turn.lastInfo = { ...(turn.lastInfo || {}), ...info };
-        turn.assistantMessagesMap.set(msgId, turn.lastInfo);
+      if (turn) {
+        const msgId = props.assistantMessageID || turn.lastInfo?.id || '';
+        if (msgId) {
+          const createdAt = turn.v2CreatedAt?.get(msgId)
+            ?? (typeof turn.lastInfo?.time?.created === 'number' ? turn.lastInfo.time.created : turn.createdAt)
+            ?? Date.now();
+          const completedAt = typeof evt?.created === 'number' ? evt.created : Date.now();
+          const info = {
+            id: msgId,
+            type: 'assistant',
+            role: 'assistant',
+            turnID: turn.turnID,
+            time: { created: createdAt, completed: completedAt },
+            tokens: props?.tokens && typeof props.tokens === 'object' ? props.tokens : null,
+            cost: props?.cost,
+          };
+          turn.lastInfo = { ...(turn.lastInfo || {}), ...info };
+          turn.assistantMessagesMap.set(msgId, turn.lastInfo);
+          emitRecord(sessionID || turn.sessionId, buildRecord(info, null));
+        }
       }
       break;
     }
     case 'session.usage.updated': {
       if (turn && props?.tokens && typeof props.tokens === 'object') {
-        const msgId = props.assistantMessageID || turn.lastInfo?.id || 'default';
-        turn.lastInfo = {
-          ...(turn.lastInfo || {}),
-          id: msgId,
-          type: 'assistant',
-          role: 'assistant',
-          tokens: props.tokens,
-          cost: props.cost,
-        };
-        turn.assistantMessagesMap.set(msgId, turn.lastInfo);
+        const msgId = props.assistantMessageID || turn.lastInfo?.id || null;
+        if (msgId && msgId !== 'default') {
+          turn.lastInfo = {
+            ...(turn.lastInfo || {}),
+            id: msgId,
+            type: 'assistant',
+            role: 'assistant',
+            tokens: props.tokens,
+            cost: props.cost,
+          };
+          turn.assistantMessagesMap.set(msgId, turn.lastInfo);
+        } else {
+          // There is no message to own this usage yet. Keep the fact on the
+          // turn and attach it when the engine names the assistant message;
+          // inventing a `default` record would pollute the transcript.
+          turn.pendingUsage = { tokens: props.tokens, cost: props.cost };
+        }
         const usage = tokensToUsage(props.tokens);
         if (usage) {
           if (typeof props.cost === 'number' && props.cost > 0) {
@@ -1704,6 +1862,7 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
         if (callID && name) {
           turn.toolNames.set(callID, name);
         }
+        _emitV2ToolPart(turn, sessionID, props, evt, { status: 'streaming', input: '' }, name);
       }
       break;
     }
@@ -1722,9 +1881,15 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
           const emittedJson = turn.toolUseInput.get(callID);
           if (emittedJson === undefined || (Object.keys(input).length > 0 && emittedJson !== inputJson)) {
             turn.toolUseInput.set(callID, inputJson);
+            // Mark the call done for the legacy reconciliation guard, but do
+            // not emit a [MESSAGE] copy: the record part below is the fact.
             turn.toolUseDone.add(callID);
-            emitToolUseMessage({ id: callID, name, input });
           }
+          _emitV2ToolPart(turn, sessionID, props, evt, {
+            status: 'running',
+            input,
+            metadata: props.metadata && typeof props.metadata === 'object' ? props.metadata : {},
+          }, name);
           const todoTool = name.toLowerCase();
           if ((todoTool === 'todowrite' || todoTool === 'todo') && Array.isArray(input.todos)) {
             _emitTodos(sessionID || turn.sessionId, input.todos, type);
@@ -1743,6 +1908,18 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
       }
       break;
     }
+    case 'session.tool.progress': {
+      if (turn) {
+        const callID = _resolveToolCallId(props, turn);
+        const name = turn.toolNames.get(callID) || props.name || props.tool || 'tool';
+        _emitV2ToolPart(turn, sessionID, props, evt, {
+          status: 'running',
+          input: _toolInputFrom(turn, callID, props),
+          metadata: props.metadata && typeof props.metadata === 'object' ? props.metadata : {},
+        }, name);
+      }
+      break;
+    }
     case 'session.tool.success':
     case 'session.tool.failed': {
       if (turn) {
@@ -1758,8 +1935,12 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
           } else {
             content = props.output ?? props.result ?? '';
           }
-          emitToolResultMessage({ toolUseId: callID, content, isError });
           const name = turn.toolNames.get(callID) || props.name || props.tool || '';
+          const toolInput = _toolInputFrom(turn, callID, props);
+          const metadata = props.metadata && typeof props.metadata === 'object' ? props.metadata : {};
+          _emitV2ToolPart(turn, sessionID, props, evt, isError
+            ? { status: 'error', input: toolInput, metadata, error: content }
+            : { status: 'completed', input: toolInput, metadata, output: content }, name);
           if (isSubagentToolName(name)) {
             _registerSubagentCall({
               parentSessionId: sessionID || turn.sessionId,
@@ -1780,23 +1961,109 @@ function _dispatchInnerEvent(type, props, sessionID, turn, evt) {
       }
       break;
     }
-    case 'session.shell.started':
-      logDebug('session.shell.started:', props?.shell?.id, props?.shell?.command);
+    case 'session.shell.started': {
+      const shell = props?.shell && typeof props.shell === 'object' ? props.shell : {};
+      const shellID = typeof shell.id === 'string' && shell.id ? shell.id : '';
+      const command = typeof shell.command === 'string' ? shell.command : '';
+      const sid = sessionID || turn?.sessionId || null;
+      logDebug('session.shell.started:', shellID, command);
+      if (!turn || !sid) break;
+      // v2 shell is a command, not a prompt: the host needs a user record and
+      // tool card because the engine does not expose one through a message
+      // update. v1 keeps its engine shell message and streams an AI reply, so
+      // synthesizing here would double-write the row.
+      if (!engineRegistry.isV2()) break;
+      const recordID = `shell:${turn.turnID || shellID || Date.now()}`;
+      turn.shellRecordID = recordID;
+      turn.shellPartID = shellID || `${recordID}:tool`;
+      turn.shellCommand = command;
+      turn.shellEnded = false;
+      if (!turn.shellMessageIds) turn.shellMessageIds = new Set();
+      if (shellID) turn.shellMessageIds.add(shellID);
+      if (turn.turnID) turn.shellMessageIds.add(turn.turnID);
+      const createdAt = typeof shell.time?.created === 'number' ? shell.time.created : Date.now();
+      turn.shellCreatedAt = createdAt;
+      emitRecord(sid, {
+        id: recordID,
+        role: 'user',
+        turnID: turn.turnID ?? null,
+        createdAt,
+        completedAt: null,
+        status: 'streaming',
+        parts: null,
+      });
+      emitPart({
+        sessionID: sid,
+        messageID: recordID,
+        part: { id: 'user-prompt', type: 'text', text: `!${command}` },
+      });
+      emitPart({
+        sessionID: sid,
+        messageID: recordID,
+        part: {
+          id: turn.shellPartID,
+          type: 'tool',
+          callID: turn.shellPartID,
+          tool: 'bash',
+          name: 'bash',
+          state: { status: 'running', input: { command } },
+          time: { created: createdAt },
+        },
+      });
       break;
+    }
     case 'session.shell.ended': {
-      const exitCode = props?.shell?.exit ?? props?.output?.exit ?? 0;
-      const rawOutput = props?.output?.output || props?.output?.stdout || props?.output?.stderr || '';
-      logDebug('session.shell.ended:', props?.shell?.id, 'exit:', exitCode, 'outputLen:', rawOutput.length);
-      if (!turn || turn.toolUseDone.size === 0) {
-        if (rawOutput) {
-          emitJsonStringMarker('[CONTENT_DELTA]', rawOutput);
-        } else if (exitCode !== 0) {
-          emitJsonStringMarker('[CONTENT_DELTA]', `Process exited with code ${exitCode}\n`);
-        }
+      const shell = props?.shell && typeof props.shell === 'object' ? props.shell : {};
+      const output = props?.output && typeof props.output === 'object' ? props.output : {};
+      const shellID = typeof shell.id === 'string' && shell.id ? shell.id : '';
+      const exitCode = typeof shell.exit === 'number' ? shell.exit
+        : (typeof output.exit === 'number' ? output.exit : 0);
+      const rawOutput = output.output || output.stdout || output.stderr || '';
+      const sid = sessionID || turn?.sessionId || null;
+      logDebug('session.shell.ended:', shellID, 'exit:', exitCode, 'outputLen:', String(rawOutput).length);
+      // `shell.ended` is the command terminal for both engine generations.
+      // v1 additionally has its engine shell row/parts; v2 has the synthetic
+      // user row written by `session.shell.started`.
+      if (turn && sid && turn.shellRecordID) {
+        turn.shellEnded = true;
+        const partID = turn.shellPartID || shellID || `${turn.shellRecordID}:tool`;
+        emitPart({
+          sessionID: sid,
+          messageID: turn.shellRecordID,
+          part: {
+            id: partID,
+            type: 'tool',
+            callID: partID,
+            tool: 'bash',
+            name: 'bash',
+            state: exitCode === 0
+              ? { status: 'completed', input: { command: turn.shellCommand || '' }, output: String(rawOutput) }
+              : {
+                status: 'error',
+                input: { command: turn.shellCommand || '' },
+                error: String(rawOutput) || `Process exited with code ${exitCode}`,
+                output: String(rawOutput),
+              },
+            time: { created: turn.createdAt, end: Date.now() },
+          },
+        });
+        emitRecord(sid, {
+          id: turn.shellRecordID,
+          role: 'user',
+          turnID: turn.turnID ?? null,
+          createdAt: turn.shellCreatedAt ?? turn.createdAt,
+          completedAt: Date.now(),
+          status: 'complete',
+          parts: null,
+        });
       }
+      // The command result is the whole turn. A non-zero exit is a tool error,
+      // not a failed turn, so the transport still settles successfully.
       if (turn) {
-        _settleTurn(turn, { success: exitCode === 0, reason: exitCode === 0 ? 'idle' : 'error' });
+        _settleTurn(turn, { success: true });
       }
+      // Both engine generations end the command turn here. If a later engine
+      // version adds an assistant reply, it must emit another explicit turn.
       break;
     }
     case 'session.status': {
@@ -2147,9 +2414,96 @@ function _handlePartUpdated(props, turn) {
  * Returning an empty id is deliberate: the host must not invent one.</p>
  */
 function _currentAssistantMessageID(turn, props) {
+  // v2 names the owning message `assistantMessageID`; v1 compatibility deltas
+  // use `messageID`. Both must resolve to the same record id so [RECORD],
+  // [PART] and [PART_DELTA] never split one answer across two rows.
+  if (typeof props?.assistantMessageID === 'string' && props.assistantMessageID) return props.assistantMessageID;
   if (typeof props?.messageID === 'string' && props.messageID) return props.messageID;
   if (typeof turn?.lastInfo?.id === 'string' && turn.lastInfo.id) return turn.lastInfo.id;
   return '';
+}
+
+/**
+ * Stable part id for one v2 text/reasoning block.
+ *
+ * <p>v2 delta events name the block by `assistantMessageID` + `ordinal`, not by
+ * a part id. The derived id mirrors opencode's own UI identity, so the same
+ * block keeps one identity from the first delta through its final [PART].</p>
+ */
+function _v2PartID(messageID, kind, props) {
+  if (!messageID) return '';
+  const ordinal = Number.isInteger(props?.ordinal) ? props.ordinal : 0;
+  return `${messageID}:${kind}:${ordinal}`;
+}
+
+/**
+ * Create the assistant record header once per v2 message.
+ *
+ * <p>v2 text/reasoning events name the assistant message but do not carry the
+ * engine's full message info. The header is therefore minimal; `step.ended`
+ * completes it later with tokens/cost. `parts: null` on that completion keeps
+ * the parts already collected from deltas.</p>
+ */
+function _ensureV2AssistantRecord(turn, sessionID, messageID, props, evt) {
+  if (!turn || !sessionID || !messageID) return;
+  if (!turn.v2RecordedMessages) turn.v2RecordedMessages = new Set();
+  if (turn.v2RecordedMessages.has(messageID)) return;
+  turn.v2RecordedMessages.add(messageID);
+  const createdAt = typeof props?.time?.created === 'number'
+    ? props.time.created
+    : (typeof evt?.created === 'number' ? evt.created : turn.createdAt || Date.now());
+  if (!turn.v2CreatedAt) turn.v2CreatedAt = new Map();
+  turn.v2CreatedAt.set(messageID, createdAt);
+  emitRecord(sessionID, {
+    id: messageID,
+    role: 'assistant',
+    parentID: null,
+    turnID: turn.turnID ?? null,
+    turnId: turn.turnId ?? null,
+    createdAt,
+    completedAt: null,
+    status: 'streaming',
+    model: null,
+    tokens: null,
+    cost: null,
+    summary: false,
+    agent: null,
+    parts: null,
+  });
+}
+
+/**
+ * Mirror one v2 tool lifecycle step as a record part.
+ *
+ * <p>v2 names the tool by `id` and its owner by `assistantMessageID`; the host
+ * renders the card from this part, so the tool call is no longer a legacy
+ * `[MESSAGE]` side channel.</p>
+ */
+function _emitV2ToolPart(turn, sessionID, props, evt, state, name) {
+  const sid = sessionID || turn?.sessionId;
+  const callID = typeof props?.id === 'string' && props.id
+    ? props.id
+    : (typeof props?.toolID === 'string' ? props.toolID : '');
+  if (!sid || !callID) return;
+  const messageID = _currentAssistantMessageID(turn, props);
+  _ensureV2AssistantRecord(turn, sid, messageID, props, evt);
+  const created = typeof props?.time?.created === 'number'
+    ? props.time.created
+    : (typeof evt?.created === 'number' ? evt.created : Date.now());
+  const toolName = name || props?.name || props?.tool || 'tool';
+  emitPart({
+    sessionID: sid,
+    messageID,
+    part: {
+      id: callID,
+      type: 'tool',
+      callID,
+      tool: toolName,
+      name: toolName,
+      state,
+      time: { created },
+    },
+  });
 }
 
 /**
@@ -2356,6 +2710,72 @@ function _settleTurn(turn, { success, error, reason } = {}) {
   // still pending for this parent.
   _reconcileSubagentsForParent(turn.sessionId);
   turn.success = success;
+  // v2 normally completes each record through `session.step.ended`, but v1 has
+  // no step terminal and a v2 turn can settle while intermediate tool-call
+  // records are still streaming. A turn terminal is authoritative for every
+  // assistant record in that turn, not just the last one; otherwise the view
+  // aggregates a turn containing stale `streaming` rows and can never stamp
+  // its duration. Re-emitting with the engine's completed time is idempotent.
+  if (!turn.isCompaction) {
+    const assistantIds = new Set();
+    if (turn.v2RecordedMessages) {
+      for (const id of turn.v2RecordedMessages) assistantIds.add(id);
+    }
+    if (turn.assistantMessagesMap) {
+      for (const id of turn.assistantMessagesMap.keys()) assistantIds.add(id);
+    }
+    if (turn.lastInfo?.id) assistantIds.add(turn.lastInfo.id);
+    for (const id of assistantIds) {
+      // `default` is not an engine id. Older usage events could fall back to
+      // it; never turn that placeholder into an assistant record.
+      if (!id || id === 'default' || !turn.sessionId) continue;
+      const known = turn.assistantMessagesMap?.get(id) || (turn.lastInfo?.id === id ? turn.lastInfo : null) || {};
+      const createdAt = turn.v2CreatedAt?.get(id)
+        ?? (typeof known.time?.created === 'number' ? known.time.created : turn.createdAt)
+        ?? Date.now();
+      const completedAt = typeof known.time?.completed === 'number'
+        ? known.time.completed
+        : Date.now();
+      emitRecord(turn.sessionId, buildRecord({
+        id,
+        role: 'assistant',
+        turnID: turn.turnID,
+        time: { created: createdAt, completed: completedAt },
+        tokens: known.tokens ?? (turn.lastInfo?.id === id ? turn.lastInfo?.tokens : null),
+        cost: known.cost ?? (turn.lastInfo?.id === id ? turn.lastInfo?.cost : undefined),
+      }, null));
+    }
+    if (turn.shellRecordID && turn.sessionId) {
+      emitRecord(turn.sessionId, {
+        id: turn.shellRecordID,
+        role: 'user',
+        turnID: turn.turnID ?? null,
+        createdAt: turn.shellCreatedAt ?? turn.createdAt,
+        completedAt: Date.now(),
+        status: 'complete',
+        parts: null,
+      });
+      if (!turn.shellEnded && turn.shellPartID) {
+        emitPart({
+          sessionID: turn.sessionId,
+          messageID: turn.shellRecordID,
+          part: {
+            id: turn.shellPartID,
+            type: 'tool',
+            callID: turn.shellPartID,
+            tool: 'bash',
+            name: 'bash',
+            state: {
+              status: 'error',
+              error: error?.message || 'Shell command did not finish',
+              input: { command: turn.shellCommand || '' },
+            },
+            time: { created: turn.createdAt, end: Date.now() },
+          },
+        });
+      }
+    }
+  }
   if (success) {
     // The turn is over, so the engine has the first user message to name the
     // session from. Fire-and-forget: naming must never delay the turn result.
@@ -2404,6 +2824,30 @@ function _emitTurnEndOnce(turn, reason) {
 }
 
 /**
+ * Create the prompt/turn correlation id.
+ *
+ * <p>For v2 this is sent as the prompt's user message id, so the engine and
+ * our records share one identity from the first event. The shape matches the
+ * engine's `msg_` namespace (a ULID after the prefix) rather than inventing a
+ * second id space that would need reconciling later.</p>
+ */
+function _newTurnID() {
+  const alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  let time = Date.now();
+  let timestamp = '';
+  for (let i = 0; i < 10; i += 1) {
+    timestamp = alphabet[time % 32] + timestamp;
+    time = Math.floor(time / 32);
+  }
+  const bytes = randomBytes(16);
+  let randomness = '';
+  for (let i = 0; i < 16; i += 1) {
+    randomness += alphabet[bytes[i] % 32];
+  }
+  return `msg_${timestamp}${randomness}`;
+}
+
+/**
  * @param {string|null} requestId - the request this turn answers (control plane)
  * @param {string} sessionId - the session the turn belongs to (data plane)
  */
@@ -2412,6 +2856,9 @@ function _createTurn(requestId = null, sessionId = null) {
   return {
     requestId,
     sessionId,
+    // UI-facing turn identity. Assistant records in this turn carry it, and
+    // the host/webview group on it instead of inferring adjacency.
+    turnID: _newTurnID(),
     // `turnId` is stamped from the first SSE event's `durable.seq`; null until
     // then (and on servers that don't provide one).
     turnId: null,
@@ -2436,6 +2883,7 @@ function _createTurn(requestId = null, sessionId = null) {
     stepTokens: null,
     stepTokensMap: new Map(),
     lastInfo: null,
+    pendingUsage: null,
     assistantMessagesMap: new Map(),
     toolNames: new Map(),
     // 最近一次 session.status:retry 的人话原因，供 180s 兜底文案引用。
@@ -2444,6 +2892,13 @@ function _createTurn(requestId = null, sessionId = null) {
     // arrives incrementally (`session.tool.input` can fire several times for
     // one call), so without this the webview would pop the same dialog again.
     questionPrompted: new Set(),
+    // v2 assistant message ids whose record header was already emitted. Kept
+    // separate from `assistantMessagesMap` because that map is populated by
+    // step/usage events, which can arrive after the first text delta.
+    v2RecordedMessages: new Set(),
+    // created timestamps for the same ids, so step.ended can complete the
+    // record without moving it to the end of the ledger.
+    v2CreatedAt: new Map(),
   };
 }
 
@@ -2750,6 +3205,17 @@ export async function sendMessagePersistent(params = {}) {
   });
   _activeTurns.set(sessionId, turn);
 
+  // v2 knows the prompt's user message id before the engine answers. Hand the
+  // host that identity so its provisional prompt row can become the engine
+  // row; v1 still gets the engine's own user record.
+  if (engineRegistry.isV2()) {
+    emitTurnStart({
+      sessionId,
+      requestId: currentReqId,
+      turnID: turn.turnID,
+    });
+  }
+
   logDebug(
     `send session=${sessionId} agent=${agent || '-'} model=${safeParams.model || '-'}`
     + ` command=${validSlashCommand || '-'} attachments=${fileParts.length}`
@@ -2764,6 +3230,7 @@ export async function sendMessagePersistent(params = {}) {
       // 的 {providerID, modelID} 对象不同——传原始字符串。
       await sdk.sendCommand(sessionId, validSlashCommand, {
         arguments: commandArgs,
+        messageID: turn.turnID,
         model: typeof safeParams.model === 'string' && safeParams.model.trim() ? safeParams.model.trim() : undefined,
         agent,
         variant,
@@ -2772,6 +3239,7 @@ export async function sendMessagePersistent(params = {}) {
       });
     } else {
       await sdk.promptAsync(sessionId, promptText, {
+        messageID: turn.turnID,
         model: model || undefined,
         agent,
         variant,
@@ -2792,6 +3260,9 @@ export async function sendMessagePersistent(params = {}) {
       _emitTurnEndOnce(turn, 'aborted');
       console.log(JSON.stringify({ success: false, aborted: true, elapsedMs: Date.now() - startedAt }));
       return;
+    }
+    if (!turn.settled) {
+      _settleTurn(turn, { success: false, error: err, reason: 'error' });
     }
     endStream({ sessionId });
     _emitTurnEndOnce(turn, turn.settleReason || 'error');
@@ -2885,6 +3356,7 @@ export async function sendShellPersistent(params = {}) {
 
   try {
     await sdk.shellAsync(sessionId, rawCommand, {
+      id: turn.turnID,
       model: model || undefined,
       agent,
       directory,
@@ -2893,7 +3365,7 @@ export async function sendShellPersistent(params = {}) {
     // Wait for session.shell.ended / session.idle / session.error / abort to settle the turn.
     let timerId = null;
     const timeoutPromise = new Promise((_, reject) => {
-      timerId = setTimeout(() => reject(new Error('Shell execution timed out after 60s')), 60000);
+      timerId = setTimeout(() => reject(new Error('Shell execution timed out after 180s')), 180000);
     });
     try {
       await Promise.race([turn.promise, timeoutPromise]);
@@ -2906,6 +3378,13 @@ export async function sendShellPersistent(params = {}) {
       _emitTurnEndOnce(turn, 'aborted');
       console.log(JSON.stringify({ success: false, aborted: true, elapsedMs: Date.now() - startedAt }));
       return;
+    }
+    if (!turn.settled) {
+      _settleTurn(turn, {
+        success: false,
+        error: err,
+        reason: /timed out/i.test(err?.message || '') ? 'timeout' : 'error',
+      });
     }
     endStream({ sessionId });
     _emitTurnEndOnce(turn, turn.settleReason === 'disconnected' ? 'disconnected' : 'error');
@@ -2921,6 +3400,15 @@ export async function sendShellPersistent(params = {}) {
   } finally {
     _activeTurns.delete(sessionId);
   }
+
+  // A shell turn has no assistant reply to finish: the completed shell record
+  // and tool part are the entire result. Do not fetch "the final assistant"
+  // here, or a previous prompt's usage/message would be replayed as if it
+  // belonged to this command.
+  endStream({ sessionId });
+  _emitTurnEndOnce(turn, 'idle');
+  console.log(JSON.stringify({ success: true, sessionId }));
+  return;
 
   // ── Success: usage + full message + end markers ─────────────────────────
   // turn.lastInfo 由 SSE message.updated 积累（含 tokens）。它就绪时直接用，
