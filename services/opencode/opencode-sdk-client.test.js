@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as registry from './engine-registry.js';
 import {
+  commitRevertSession,
   createSession,
   findFiles,
   getAgents,
@@ -14,6 +15,7 @@ import {
   normalizeMessageEntry,
   promptAsync,
   resetClient,
+  revertSession,
   setBaseUrl,
   setSessionAgent,
   setSessionModel,
@@ -1089,6 +1091,43 @@ test('listAllMessages walks every cursor and returns one chronological list', as
     assert.deepEqual(all.map((entry) => entry.info.id), ['msg_1', 'msg_2', 'msg_3']);
     assert.equal(stub.calls.length, 2);
     assert.equal(new URL(stub.calls[1].href).searchParams.get('cursor'), 'CUR_2');
+  } finally {
+    stub.restore();
+  }
+});
+
+test('v2 revertSession stages the message and applies its file snapshot', async () => {
+  lockV2();
+  const stub = stubFetch(() => jsonResponse({ data: { messageID: 'msg_revert' } }));
+  try {
+    await revertSession(SESSION_ID, 'msg_revert');
+    assert.equal(stub.calls[0].path, `/api/session/${SESSION_ID}/revert/stage`);
+    assert.deepEqual(JSON.parse(stub.calls[0].init.body), {
+      messageID: 'msg_revert',
+      files: true,
+    });
+  } finally {
+    stub.restore();
+  }
+});
+
+test('v2 commitRevertSession posts to /revert/commit and reports the commit', async () => {
+  lockV2();
+  const stub = stubFetch(() => ({ ok: true, status: 204, text: async () => '' }));
+  try {
+    assert.equal(await commitRevertSession(SESSION_ID), true);
+    assert.equal(stub.calls[0].path, `/api/session/${SESSION_ID}/revert/commit`);
+    assert.equal(stub.calls[0].init.method, 'POST');
+  } finally {
+    stub.restore();
+  }
+});
+
+test('v2 commitRevertSession treats 404 as no staged revert', async () => {
+  lockV2();
+  const stub = stubFetch(() => ({ ok: false, status: 404, text: async () => '' }));
+  try {
+    assert.equal(await commitRevertSession(SESSION_ID), false);
   } finally {
     stub.restore();
   }

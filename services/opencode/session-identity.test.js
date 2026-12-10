@@ -26,6 +26,7 @@ import {
   _emitTurnEndOnce,
   _trackSession,
   _resolveSession,
+  _commitStagedRevert,
 } from './opencode-daemon-service.js';
 
 /**
@@ -45,6 +46,23 @@ function captureEmits(fn) {
   };
   try {
     fn();
+  } finally {
+    process.stdout.write = originalWrite;
+  }
+  return captured;
+}
+
+/** Async variant of captureEmits for paths that await the wire. */
+async function captureEmitsAsync(fn) {
+  const captured = [];
+  const originalWrite = process.stdout.write;
+  process.stdout.write = function (chunk) {
+    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    captured.push({ line: text.trim(), ctx: currentContext() });
+    return true;
+  };
+  try {
+    await fn();
   } finally {
     process.stdout.write = originalWrite;
   }
@@ -1182,6 +1200,36 @@ test('a late message.updated for an already-failed compaction does not start it 
     assert.equal(readMarkers(emitted, '[COMPACTION_ENDED]').length, 0);
   } finally {
     _activeTurns.delete(sessionId);
+  }
+});
+
+test('a staged v2 revert is committed before the next prompt and clears the bar', async () => {
+  registry.reset();
+  registry.lock('v2', { probePath: '/api/info', status: 200, apiVersion: 2 });
+  setBaseUrl('http://localhost:4096');
+  resetClient();
+  _trackSession('ses_revert_send', {
+    directory: '/repo',
+    revert: { messageID: 'msg_boundary' },
+  });
+
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ href: String(url), init });
+    return { ok: true, status: 204, text: async () => '' };
+  };
+  try {
+    const emitted = await captureEmitsAsync(() => _commitStagedRevert('ses_revert_send', '/repo'));
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].href, /\/api\/session\/ses_revert_send\/revert\/commit/);
+    assert.equal(calls[0].init.method, 'POST');
+    assert.ok(emitted.some((entry) => (
+      entry.line.includes('[REVERT_STATE]') && entry.line.includes('"hasRevert":false')
+    )));
+  } finally {
+    globalThis.fetch = originalFetch;
+    registry.reset();
   }
 });
 

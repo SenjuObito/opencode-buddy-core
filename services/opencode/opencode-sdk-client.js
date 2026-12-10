@@ -1288,7 +1288,10 @@ export async function revertSession(sessionId, messageID, directory) {
     let res = await fetch(stageUrl, {
       method: 'POST',
       headers,
-      body: JSON.stringify(messageID ? { messageID } : {}),
+      // v2 keeps the message pointer and the file snapshot separate: without
+      // `files: true` the revert only marks "void from here on" and the edited
+      // files stay on disk until something else applies the snapshot.
+      body: JSON.stringify(messageID ? { messageID, files: true } : {}),
     });
     if (!res.ok && res.status === 404) {
       const fallbackUrl = `${getEffectiveBaseUrl()}/api/session/${encodeURIComponent(sessionId)}/revert${query}`;
@@ -1315,6 +1318,44 @@ export async function revertSession(sessionId, messageID, directory) {
     throw new Error(`Revert failed: ${JSON.stringify(result.error)}`);
   }
   return result.data;
+}
+
+/**
+ * Commit a staged v2 revert. The commit is what actually deletes the messages
+ * from the revert boundary onward; v1 does the same cleanup implicitly when the
+ * next prompt starts, so this is a v2-only concern.
+ *
+ * @param {string} sessionId
+ * @param {string} [directory]
+ * @returns {Promise<boolean>} true when a staged revert was committed
+ */
+export async function commitRevertSession(sessionId, directory) {
+  if (!engineRegistry.isV2()) {
+    return false;
+  }
+  const headers = { ...getAuthHeader() };
+  if (directory) {
+    headers['x-opencode-directory'] = encodeURIComponent(directory);
+  }
+  const query = directory ? `?directory=${encodeURIComponent(directory)}` : '';
+  const url = `${getEffectiveBaseUrl()}/api/session/${encodeURIComponent(sessionId)}/revert/commit${query}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+  });
+  if (res.status === 204) {
+    return true;
+  }
+  // No staged revert is a no-op, not an error: every prompt goes through this
+  // path, and most of them have nothing to commit.
+  if (res.status === 400 || res.status === 404) {
+    return false;
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Commit revert failed: HTTP ${res.status}${errText ? ` - ${errText}` : ''}`);
+  }
+  return true;
 }
 
 /**

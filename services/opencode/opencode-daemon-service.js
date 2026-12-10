@@ -201,7 +201,7 @@ let _subagentHistoryReader = getSubagentHistory;
 // purely so the session-identity and turn-terminal contracts can be asserted
 // without a live server: identity injection and turn settling are exactly where
 // the multi-session defects lived. Not part of the public daemon API.
-export { _handleEvent, _activeTurns, _createTurn, _settleTurn, _emitTurnEndOnce, trackSession as _trackSession, _resolveSession };
+export { _handleEvent, _activeTurns, _createTurn, _settleTurn, _emitTurnEndOnce, trackSession as _trackSession, _resolveSession, _commitStagedRevert };
 
 /** session 目录注册表上限：超限按插入序丢最旧（近似 LRU）。条目极小，但
  * 常驻 daemon 生命周期内无界增长没有任何收益。 */
@@ -1294,6 +1294,38 @@ function _emitRevertState(sessionID, revert) {
     hasRevert: !!state,
     messageId: state?.messageID ?? '',
   });
+}
+
+/**
+ * Apply a staged v2 revert before a prompt/shell turn starts.
+ *
+ * v1 deletes the reverted tail implicitly when the next prompt runs. v2 keeps
+ * the pointer until `POST /revert/commit`, so without this the host keeps
+ * replaying the old boundary and the placeholder bar survives the send. A
+ * missing staged revert is a normal no-op; a tracked-but-stale pointer is still
+ * cleared so the UI cannot keep showing a boundary the server no longer has.
+ */
+async function _commitStagedRevert(sessionId, directory) {
+  if (!sessionId || !engineRegistry.isV2()) {
+    return;
+  }
+  const tracked = _sessions.get(sessionId)?.revert;
+  let committed = false;
+  try {
+    committed = await sdk.commitRevertSession(sessionId, directory);
+  } catch (err) {
+    // The prompt must still go out; a failed commit is logged and the normal
+    // turn/cleanup path remains the final authority.
+    logDebug('commit staged revert failed (ignored):', err?.message || err);
+  }
+  if (!committed && !tracked) {
+    return;
+  }
+  const existing = _sessions.get(sessionId);
+  if (existing) {
+    trackSession(sessionId, { ...existing, revert: undefined });
+  }
+  _emitRevertState(sessionId, null);
 }
 
 /**
@@ -3194,6 +3226,13 @@ export async function sendMessagePersistent(params = {}) {
     }
   }
 
+  // A staged revert belongs to the turn boundary. Commit only after the send
+  // has passed validation and the shell route: an empty prompt or a routed
+  // shell must not consume the undo state before its own turn starts.
+  if (!created) {
+    await _commitStagedRevert(sessionId, directory);
+  }
+
   // ── Register turn + emit stream-start markers ───────────────────────────
   beginStream(sessionId);
 
@@ -3340,6 +3379,12 @@ export async function sendShellPersistent(params = {}) {
   }
   emitSessionId(sessionId);
   bindSession(sessionId);
+
+  // Direct shell sends bypass sendMessagePersistent, so they must consume a
+  // staged revert at the same boundary as a normal prompt.
+  if (!created) {
+    await _commitStagedRevert(sessionId, directory);
+  }
 
   // ── Register turn + emit stream-start markers ───────────────────────────
   beginStream(sessionId);
