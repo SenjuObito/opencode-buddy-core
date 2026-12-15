@@ -197,7 +197,14 @@ export async function probeEngine(opts = {}) {
         }
 
         if (apiVersion === null) {
-          apiVersion = v2Path.startsWith('/api/') ? 2 : 1;
+          // A bare /api/info is not proof of v2: opencode 1.x exposes the same
+          // route without an API version. Only a health endpoint (or an
+          // explicit version) is decisive; otherwise keep probing instead of
+          // guessing from the URL.
+          if (v2Path === '/api/info') {
+            break;
+          }
+          apiVersion = 2;
         }
 
         const engine = ENGINE_BY_API_VERSION[apiVersion] || 'unknown';

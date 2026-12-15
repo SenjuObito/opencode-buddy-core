@@ -55,13 +55,27 @@ test('probeEngine: /api/info with apiVersion 2 ⇒ v2', async () => {
   assert.equal(res.evidence.status, 200);
 });
 
-test('probeEngine: /api/info 200 JSON without apiVersion still means v2 (path capability)', async () => {
+test('probeEngine: a bare /api/info JSON is not proof of v2 (1.x exposes it too)', async () => {
+  const res = await probeEngine({
+    baseUrl: 'http://localhost:4096',
+    fetchImpl: fakeFetch({
+      '/api/info': response(200, { ok: true }),
+      '/config': response(200, { provider: {} }),
+    }),
+    retries: 0,
+  });
+  assert.equal(res.engine, 'v1');
+  assert.equal(res.evidence.probePath, '/config');
+});
+
+test('probeEngine: /api/info without a version and no /config ⇒ unknown, never guessed v2', async () => {
   const res = await probeEngine({
     baseUrl: 'http://localhost:4096',
     fetchImpl: fakeFetch({ '/api/info': response(200, { ok: true }) }),
+    retries: 0,
   });
-  assert.equal(res.engine, 'v2');
-  assert.equal(res.apiVersion, 2);
+  assert.equal(res.engine, 'unknown');
+  assert.equal(res.apiVersion, null);
 });
 
 test('probeEngine: the HTML SPA fallback must NOT be mistaken for v2', async () => {
