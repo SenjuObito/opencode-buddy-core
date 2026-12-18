@@ -624,6 +624,7 @@ test('v2 listMessages preserves compaction message as isCompactSummary', async (
         {
           type: 'compaction',
           id: 'cmp_123',
+          status: 'completed',
           summary: 'The session was compacted.',
           recent: 'Recent context.',
           reason: 'manual',

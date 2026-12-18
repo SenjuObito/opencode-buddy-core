@@ -8,6 +8,14 @@ Compact repo guidance for OpenCode agents working in `opencode-buddy-core`.
 - ESM project (`"type": "module"`); CommonJS files use `.cjs` (`utils/path-utils.cjs`, `services/*-service.cjs`).
 - Runtime depends on an installed, discoverable `opencode` CLI and (for real turns) `opencode serve`. Tests usually pass even when a global server is absent.
 
+## 数据来源准则（强制）
+
+- 所有业务数据（状态、原因、摘要、错误、token、费用、耗时、身份等）必须以 opencode 返回的数据为唯一准则。
+- 禁止猜测、推断或捏造 opencode 未返回的数据。禁止用间接字段（例如用 `time.completed` 推断 compaction 状态）替代 opencode 已明确提供的字段（例如 `Session.Message.Compaction.status`）。
+- opencode 返回什么状态就按什么状态透传与同步；`running` 只能依据 opencode 的后续事件或重新读取的 opencode 数据收敛，core 不得在超时、空闲、RPC 成功/失败等情况下自行生成 `completed`/`failed` 终态。
+- opencode 未提供某字段时，保留缺失/未知，或按经过查证的版本协议兼容规则处理并在代码中注明协议依据；不得硬编码默认业务值（例如无依据的 `reason: 'auto'`、`status: 'completed'`）。
+- 宿主本地兜底状态如确有必要，必须与 opencode 状态明确区分，不得复用 opencode 的枚举值伪装成 opencode 事实。
+
 ## Commands
 
 ```sh

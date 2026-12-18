@@ -1456,7 +1456,14 @@ function _endActiveCompaction(sessionID) {
   _activeCompactions.delete(sessionID);
 }
 
-/** The engine never reported a terminal event: settle the card as a failure. */
+/**
+ * The engine never reported a terminal event: close the live card with a
+ * host-observed timeout.
+ *
+ * <p>This is not an opencode compaction status. `observed` and `source` mark
+ * it as a host-local fallback so callers can tell it apart from an engine
+ * terminal event.</p>
+ */
 function _failStaleCompaction(sessionID, message) {
   const entry = _activeCompactions.get(sessionID);
   if (!entry) return;
@@ -1471,6 +1478,8 @@ function _failStaleCompaction(sessionID, message) {
     reason: entry.reason,
     summary: entry.summary || '',
     failed: true,
+    observed: true,
+    source: 'host-timeout',
     error: message,
     startedAt: entry.startedAt,
   });

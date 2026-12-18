@@ -2064,8 +2064,10 @@ export function normalizeMessageEntry(entry, sessionId) {
     // Keep the lifecycle facts for every caller (v1 entries, v2 list pages and
     // single-message reads). The host renders a failed compaction as a failure
     // card and uses `compactionReason` for its wording.
-    if (info.compactionStatus == null) {
-      info.compactionStatus = info.status || 'completed';
+    // v1 has no `Session.Message.Compaction.status`; keep the field absent
+    // instead of inventing one. v2 carries the status on every compaction row.
+    if (info.compactionStatus == null && typeof info.status === 'string' && info.status) {
+      info.compactionStatus = info.status;
     }
     if (info.compactionReason == null) {
       // v1 has no reason field and produced compaction through the manual
@@ -2226,11 +2228,10 @@ export async function listMessagesPage(sessionId, directory, options = {}) {
           // them: without `status` a failed compaction would render as a
           // successful summary, and without `reason` the card cannot say
           // whether the user or the context window triggered it.
-          m.info.compactionStatus = m.info.status || m.info.compactionStatus || 'completed';
+          m.info.compactionStatus = m.info.status || m.info.compactionStatus;
           m.info.compactionReason = m.info.reason
             || m.info.compactionReason
-            || m.info.compactMetadata?.trigger
-            || 'auto';
+            || m.info.compactMetadata?.trigger;
           if (!m.info.compactMetadata) {
             // The summary is the message body, not a user instruction: copying
             // it into `userContext` made the webview print the whole summary
@@ -2305,11 +2306,12 @@ export async function listMessagesPage(sessionId, directory, options = {}) {
           time: m.time || {},
           isCompactSummary: true,
           // Lifecycle facts from the persisted row: the host renders a failed
-          // compaction as a failure card, not as an empty summary.
+          // compaction as a failure card, not as an empty summary. Never fill a
+          // missing status/reason with a made-up default; opencode owns them.
           status: m.status,
-          reason: m.reason || 'auto',
-          compactionStatus: m.status || 'completed',
-          compactionReason: m.reason || 'auto',
+          reason: m.reason,
+          compactionStatus: m.status,
+          compactionReason: m.reason,
           error: m.error,
           tokens: m.tokens,
           cost: m.cost,
@@ -2319,7 +2321,7 @@ export async function listMessagesPage(sessionId, directory, options = {}) {
           // The summary is the text part; `userContext` means a user-supplied
           // focus for /compact and must not be filled with the summary itself.
           compactMetadata: {
-            trigger: m.reason || 'auto',
+            ...(m.reason ? { trigger: m.reason } : {}),
             ...(m.metadata && typeof m.metadata === 'object' ? m.metadata : {}),
           },
           sessionID: sessionId,
