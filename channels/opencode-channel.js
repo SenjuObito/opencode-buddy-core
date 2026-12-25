@@ -21,6 +21,9 @@ import {
   getAgents as openCodeGetAgents,
   getCommands as openCodeGetCommands,
   getMcpStatus as openCodeGetMcpStatus,
+  connectMcpServer as openCodeConnectMcpServer,
+  disconnectMcpServer as openCodeDisconnectMcpServer,
+  listSkills as openCodeListSkills,
   shareSession as openCodeShareSession,
   unshareSession as openCodeUnshareSession,
   revertSession as openCodeRevertSession,
@@ -345,6 +348,34 @@ export async function handleOpenCodeCommand(command, args, stdinData) {
       break;
     }
 
+    case 'connectMcpServer': {
+      const { name, directory } = stdinData || {};
+      await ensureServerReady();
+      const res = await openCodeConnectMcpServer(name || '', directory || undefined);
+      console.log(JSON.stringify({ provider: 'opencode', name, ...res }));
+      break;
+    }
+
+    case 'disconnectMcpServer': {
+      const { name, directory } = stdinData || {};
+      await ensureServerReady();
+      const res = await openCodeDisconnectMcpServer(name || '', directory || undefined);
+      console.log(JSON.stringify({ provider: 'opencode', name, ...res }));
+      break;
+    }
+
+    case 'listSkills': {
+      const { directory } = stdinData || {};
+      await ensureServerReady();
+      const skills = await openCodeListSkills(directory || undefined);
+      console.log(JSON.stringify({
+        success: true,
+        provider: 'opencode',
+        skills: Array.isArray(skills) ? skills : [],
+      }));
+      break;
+    }
+
     case 'replyPermission': {
       const { sessionId, permissionID, reply, rejectMessage, directory } = stdinData || {};
       // Reply endpoint is workspace-scoped; prefer the daemon's session
@@ -486,7 +517,7 @@ export async function handleOpenCodeCommand(command, args, stdinData) {
 export function getOpenCodeCommandList() {
   return [
     'send', 'listModels', 'listMessages', 'getSubagentHistory', 'getSessionSubagents', 'getSessionInfo', 'listAgents', 'listCommands',
-    'listMcpServers', 'getMcpStatus', 'replyPermission', 'replyQuestion', 'rejectQuestion',
+    'listMcpServers', 'getMcpStatus', 'connectMcpServer', 'disconnectMcpServer', 'listSkills', 'replyPermission', 'replyQuestion', 'rejectQuestion',
     'shareSession', 'unshareSession', 'revert', 'unrevert', 'fork', 'summarize',
     'findFiles', 'listFiles', 'listSessions', 'deleteSession', 'updateSessionTitle', 'toggleFavorite',
   ];

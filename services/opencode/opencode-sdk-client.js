@@ -2636,16 +2636,40 @@ export async function listFiles({ path = '', directory, limit = 200 } = {}) {
 export async function getMcpStatus(directory) {
   if (engineRegistry.isV2()) {
     try {
+      const headers = { ...getAuthHeader() };
+      if (directory) headers['x-opencode-directory'] = encodeURIComponent(directory);
       const url = `${getEffectiveBaseUrl()}/api/mcp`;
-      const res = await fetch(url, { headers: getAuthHeader() });
+      const res = await fetch(url, { headers });
       if (!res.ok) return [];
       const json = await res.json();
-      const list = Array.isArray(json.data) ? json.data : (Array.isArray(json) ? json : []);
-      return list.map((item) => ({
-        name: typeof item === 'string' ? item : (item.name || item.id || 'mcp'),
-        status: item.status || 'connected',
-        error: item.error,
-      }));
+      const rawData = json && typeof json === 'object' && 'data' in json ? json.data : json;
+      if (Array.isArray(rawData)) {
+        return rawData.map((item) => {
+          const statusObj = item?.status && typeof item.status === 'object' ? item.status : null;
+          const statusStr = typeof item?.status === 'string'
+            ? item.status
+            : (typeof statusObj?.status === 'string' ? statusObj.status : 'unknown');
+          const errorStr = typeof item?.error === 'string'
+            ? item.error
+            : (typeof statusObj?.error === 'string' ? statusObj.error : undefined);
+          return {
+            name: typeof item === 'string' ? item : (item?.name || item?.id || 'mcp'),
+            status: statusStr,
+            error: errorStr,
+          };
+        });
+      }
+      if (rawData && typeof rawData === 'object') {
+        return Object.entries(rawData).map(([name, status]) => {
+          const info = status && typeof status === 'object' ? status : {};
+          return {
+            name,
+            status: typeof info.status === 'string' ? info.status : 'unknown',
+            error: typeof info.error === 'string' ? info.error : undefined,
+          };
+        });
+      }
+      return [];
     } catch {
       return [];
     }
@@ -2666,6 +2690,138 @@ export async function getMcpStatus(directory) {
         error: typeof info.error === 'string' ? info.error : undefined,
       };
     });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Connect (enable at runtime) an MCP server via OpenCode API.
+ * Smooths over v1 SDK (`mcp.connect`) and v2 HTTP (`/api/mcp/:name/connect`).
+ * @param {string} name
+ * @param {string} [directory]
+ * @returns {Promise<{ success: boolean, error?: string }>}
+ */
+export async function connectMcpServer(name, directory) {
+  if (!name) return { success: false, error: 'Missing MCP server name' };
+  if (engineRegistry.isV2()) {
+    try {
+      const headers = { ...getAuthHeader() };
+      if (directory) headers['x-opencode-directory'] = encodeURIComponent(directory);
+      const url = `${getEffectiveBaseUrl()}/api/mcp/${encodeURIComponent(name)}/connect`;
+      const res = await fetch(url, { method: 'POST', headers });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        return { success: false, error: text || `HTTP ${res.status}` };
+      }
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  try {
+    const params = { name };
+    if (directory) params.directory = directory;
+    const result = await getClient().mcp.connect(params);
+    if (result?.error) {
+      return {
+        success: false,
+        error: typeof result.error === 'string' ? result.error : JSON.stringify(result.error),
+      };
+    }
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * Disconnect (disable at runtime) an MCP server via OpenCode API.
+ * Smooths over v1 SDK (`mcp.disconnect`) and v2 HTTP (`/api/mcp/:name/disconnect`).
+ * @param {string} name
+ * @param {string} [directory]
+ * @returns {Promise<{ success: boolean, error?: string }>}
+ */
+export async function disconnectMcpServer(name, directory) {
+  if (!name) return { success: false, error: 'Missing MCP server name' };
+  if (engineRegistry.isV2()) {
+    try {
+      const headers = { ...getAuthHeader() };
+      if (directory) headers['x-opencode-directory'] = encodeURIComponent(directory);
+      const url = `${getEffectiveBaseUrl()}/api/mcp/${encodeURIComponent(name)}/disconnect`;
+      const res = await fetch(url, { method: 'POST', headers });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        return { success: false, error: text || `HTTP ${res.status}` };
+      }
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  try {
+    const params = { name };
+    if (directory) params.directory = directory;
+    const result = await getClient().mcp.disconnect(params);
+    if (result?.error) {
+      return {
+        success: false,
+        error: typeof result.error === 'string' ? result.error : JSON.stringify(result.error),
+      };
+    }
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * List currently loaded skills from OpenCode runtime API.
+ * Smooths over v1 SDK (`app.skills` → `GET /skill`) and v2 HTTP (`GET /api/skill`).
+ * @param {string} [directory]
+ * @returns {Promise<Array<{ id: string, name: string, description: string, path: string }>>}
+ */
+export async function listSkills(directory) {
+  const normalize = (rawList) => {
+    if (!Array.isArray(rawList)) return [];
+    return rawList
+      .filter((item) => item && typeof item === 'object')
+      .map((item) => {
+        const id = typeof item.id === 'string' ? item.id : (typeof item.name === 'string' ? item.name : '');
+        const name = typeof item.name === 'string' ? item.name : id;
+        const description = typeof item.description === 'string' ? item.description : '';
+        const path = typeof item.path === 'string'
+          ? item.path
+          : (typeof item.location === 'string' ? item.location : '');
+        return { id, name, description, path };
+      })
+      .filter((item) => item.id !== '');
+  };
+
+  if (engineRegistry.isV2()) {
+    try {
+      const headers = { ...getAuthHeader() };
+      if (directory) headers['x-opencode-directory'] = encodeURIComponent(directory);
+      const url = `${getEffectiveBaseUrl()}/api/skill`;
+      const res = await fetch(url, { headers });
+      if (!res.ok) return [];
+      const json = await res.json();
+      const rawList = Array.isArray(json?.data) ? json.data : (Array.isArray(json) ? json : []);
+      return normalize(rawList);
+    } catch {
+      return [];
+    }
+  }
+
+  try {
+    const params = {};
+    if (directory) params.directory = directory;
+    const result = await getClient().app.skills(params);
+    if (result?.error) return [];
+    const rawList = Array.isArray(result?.data) ? result.data : [];
+    return normalize(rawList);
   } catch {
     return [];
   }
